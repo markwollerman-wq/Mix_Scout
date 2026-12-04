@@ -1,0 +1,45 @@
+name: Build plugin
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: write          # lets the build publish a Release with the plugin zip
+
+jobs:
+  build:
+    runs-on: macos-latest  # if Mac machines are busy, try macos-15-intel (still builds for Apple Silicon)
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure
+        run: cmake -B build -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build
+        run: cmake --build build --config Release --parallel
+
+      - name: Package
+        run: |
+          mkdir -p dist
+          cp -R "build/MixScout_artefacts/Release/VST3/MIX Scout.vst3" dist/
+          echo "Architectures:"; lipo -archs "dist/MIX Scout.vst3/Contents/MacOS/MIX Scout"
+          codesign --force --deep -s - "dist/MIX Scout.vst3"
+          cd dist
+          ditto -c -k --keepParent "MIX Scout.vst3" MixScout-VST3-mac.zip
+          rm -rf "MIX Scout.vst3"
+
+      - uses: actions/upload-artifact@v4
+        continue-on-error: true
+        with:
+          name: MixScout-macOS
+          path: dist
+
+      # Same zip under Code > Releases, in case the artifact download times out
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "build-${{ github.run_number }}" dist/*.zip --repo "${{ github.repository }}" \
+            --title "MIX Scout build ${{ github.run_number }}" \
+            --notes "Mac build (Apple Silicon + Intel). Download MixScout-VST3-mac.zip."
