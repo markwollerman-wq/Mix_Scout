@@ -1,7 +1,7 @@
 // WollerLink - the shared-memory "language" between MIX Scout and MIX Command.
 //
 // FROZEN v1 RULES (never break these, so either plugin can be upgraded alone):
-//   1. Fields are only ever ADDED AT THE END of ReportV1 / FixMsgV1.
+//   1. Fields are only ever ADDED AT THE END of Report / FixMsg.
 //   2. Existing fields never move or change meaning.
 //   3. Every message carries its version and size; readers take the fields they
 //      know (min(size, sizeof(known struct))) and ignore the rest.
@@ -17,6 +17,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <cstddef>
 #include <cstring>
 #include <mutex>
 #include <set>
@@ -37,7 +38,7 @@
 namespace woller
 {
 constexpr uint32_t kMagic           = 0x524C4F57u;   // "WOLR"
-constexpr uint32_t kProtocolVersion = 1;
+constexpr uint32_t kProtocolVersion = 2;
 constexpr uint32_t kLayoutVersion   = 1;
 constexpr int      kMaxSlots        = 64;
 constexpr int      kNumBands        = 31;
@@ -53,8 +54,12 @@ constexpr const char* kShmName = "/WollerLink1";   // <= 31 chars for macOS
 #endif
 
 // ---------------------------------------------------------------------------
-// Message structs (plain data, fixed layout)
+// Message structs (plain data, fixed layout). v2 fields are appended after the v1 ones.
 // ---------------------------------------------------------------------------
+constexpr int kZones = 6;      // Sub, Low, Low-mid, Mid, Presence, Air
+constexpr int kSteps = 16;     // 1/16 steps of one bar
+constexpr int kMaxLocks = 8;
+
 enum EqType : uint8_t { EqOff = 0, EqBell = 1, EqLowShelf = 2, EqHighShelf = 3, EqLowCut = 4, EqHighCut = 5 };
 
 struct EqBand
@@ -74,17 +79,18 @@ struct FixData
     EqBand bands[kMaxEqBands];
 };
 
-struct ReportV1
+struct Report
 {
+    // ===== v1 =====
     // Header
-    uint32_t magic = kMagic, version = kProtocolVersion, size = sizeof (ReportV1), scoutBuild = 0;
+    uint32_t magic = kMagic, version = kProtocolVersion, size = sizeof (Report), scoutBuild = 0;
     // Identity
     uint64_t scoutId = 0;
     uint16_t roleId = 0;
     uint8_t  familyId = 0, nameFromTrack = 0;
     uint32_t colourARGB = 0;
     char     name[32] {};
-    // Spectrum: 31 third-octave bands, dB (full-scale sine = -3 dB)
+    // Spectrum: 31 third-octave bands, dB (full-scale sine = -3 dB). pre = mono sum before the fix
     float preBands[kNumBands] {};
     float postBands[kNumBands] {};
     // Loudness (short-term, 3 s)
@@ -101,17 +107,49 @@ struct ReportV1
     double   samplePos = 0, sampleRate = 0;
     float    bpm = 0;
     uint32_t flags = 0;
+
+    // ===== v2 =====
+    float  preSide[kNumBands] {}, preL[kNumBands] {}, preR[kNumBands] {};   // before the fix, dB
+    float  zoneStep[kZones][kSteps] {};      // rhythm fingerprint (before the fix), dB per 1/16 step
+    float  zoneFast[kZones] {};              // zone levels over the last ~40 ms (before the fix), dB
+    double ppq = 0;                          // Ableton song position, beats
+    float  beatsPerBar = 4;
+    uint8_t playing = 0, duckOn = 0, pad2[2] {};
+    float  adaptScale[kMaxEqBands] {};       // live amount of each adaptive band, 0..1
+    float  duckGainDb = 0;                   // live duck reduction (for display)
+    float  widthNow = 1.0f;
+    uint8_t lockedNow = 0, flipNow = 0, pad3[2] {};
 };
 
-struct FixMsgV1
+struct FixMsg
 {
-    uint32_t version = kProtocolVersion, size = sizeof (FixMsgV1), fixNumber = 0, pad = 0;
+    // ===== v1 =====
+    uint32_t version = kProtocolVersion, size = sizeof (FixMsg), fixNumber = 0, pad = 0;   // pad bit 0 = must understand
     FixData  fix;
     char     origin[32] {};
+
+    // ===== v2 =====
+    struct Adaptive { uint64_t partnerId = 0; float refDb = 0; uint8_t loBand = 0, hiBand = 0, mode = 0, pad = 0; };
+    Adaptive adaptive[kMaxEqBands];          // mode 1 = band follows the partner Scout
+    struct Duck
+    {
+        uint8_t on = 0, pad[3] {};
+        float depthDb = 0, freqHz = 0, releaseMs = 100, curve = 1.6f;   // freqHz 0 = whole bus
+        uint8_t steps[kSteps] {};            // 0..255 duck amount on each 1/16 step
+        uint64_t triggerId = 0;
+    } duck;
+    float width = 1.0f;                      // side level, 1 = unchanged
+    float makeupDb = 0;                      // already included in fix.trimDb (shown for info)
+    struct Lock { float startBeat = 0, endBeat = 0; } locks[kMaxLocks];
+    uint32_t numLocks = 0;
+    uint8_t flipRight = 0, pad5[3] {};       // invert the right channel's polarity (fixes out-of-phase stereo)
 };
 
-static_assert (sizeof (ReportV1) <= kReportBytes, "report too big");
-static_assert (sizeof (FixMsgV1) <= kFixBytes, "fix too big");
+constexpr uint32_t kReportSizeV1 = (uint32_t) offsetof (Report, preSide);
+constexpr uint32_t kFixSizeV1    = (uint32_t) offsetof (FixMsg, adaptive);
+
+static_assert (sizeof (Report) <= kReportBytes, "report too big");
+static_assert (sizeof (FixMsg) <= kFixBytes, "fix too big");
 static_assert (std::atomic<uint64_t>::is_always_lock_free, "need lock-free 64-bit atomics");
 
 // ---------------------------------------------------------------------------
@@ -174,30 +212,30 @@ inline bool seqRead (const std::atomic<uint32_t>& seq, void* dst, const void* sr
 }
 
 // Reads a report of any version: copies the fields this build knows about.
-inline bool readReport (const Slot& slot, ReportV1& out)
+inline bool readReport (const Slot& slot, Report& out)
 {
     unsigned char raw[kReportBytes];
     if (! seqRead (slot.reportSeq, raw, slot.report, sizeof (raw))) return false;
-    ReportV1 tmp;
+    Report tmp;
     uint32_t magic = 0, size = 0;
     std::memcpy (&magic, raw, 4);
     std::memcpy (&size, raw + 8, 4);
     if (magic != kMagic || size < 64) return false;
-    std::memcpy (&tmp, raw, std::min<size_t> (size, sizeof (ReportV1)));   // newer = extra fields ignored
+    std::memcpy (&tmp, raw, std::min<size_t> (size, sizeof (Report)));   // newer = extra fields ignored
     tmp.size = size;   // keep the sender's size so callers can see "newer"/"older"
     out = tmp;
     return true;
 }
 
-inline bool readFix (const Slot& slot, FixMsgV1& out)
+inline bool readFix (const Slot& slot, FixMsg& out)
 {
     unsigned char raw[kFixBytes];
     if (! seqRead (slot.fixSeq, raw, slot.fix, sizeof (raw))) return false;
-    FixMsgV1 tmp;
+    FixMsg tmp;
     uint32_t size = 0;
     std::memcpy (&size, raw + 4, 4);
-    if (size < 16) { out = FixMsgV1(); out.fixNumber = 0; return true; }
-    std::memcpy (&tmp, raw, std::min<size_t> (size, sizeof (FixMsgV1)));
+    if (size < 16) { out = FixMsg(); out.fixNumber = 0; return true; }
+    std::memcpy (&tmp, raw, std::min<size_t> (size, sizeof (FixMsg)));
     out = tmp;
     return true;
 }
@@ -234,7 +272,7 @@ public:
                     s.heartbeatMs.store (nowMs());
                     if (pass != 0)
                     {
-                        FixMsgV1 blank;   // a new owner never inherits someone else's fix
+                        FixMsg blank;   // a new owner never inherits someone else's fix
                         blank.fixNumber = 0;
                         seqWrite (s.fixSeq, s.fix, &blank, sizeof (blank));
                     }
@@ -268,7 +306,7 @@ public:
     }
 
     // Returns false if this slot was taken over (we went stale).
-    bool publishReport (int index, uint64_t scoutId, const ReportV1& r)
+    bool publishReport (int index, uint64_t scoutId, const Report& r)
     {
         if (! region || index < 0) return false;
         auto& s = region->slots[index];
@@ -303,21 +341,40 @@ public:
 
     uint32_t currentFixNumber (int i) const
     {
-        FixMsgV1 f;
+        FixMsg f;
         if (! region || ! readFix (region->slots[i], f)) return 0;
         return f.fixNumber;
     }
 
     uint32_t sendFix (int i, const FixData& fix, const char* origin)
     {
-        if (! region) return 0;
-        auto& s = region->slots[i];
-        FixMsgV1 m;
-        m.fixNumber = currentFixNumber (i) + 1;
+        FixMsg m;
         m.fix = fix;
         std::strncpy (m.origin, origin, sizeof (m.origin) - 1);
+        return sendFixMsg (i, m);
+    }
+
+    uint32_t sendFixMsg (int i, FixMsg m)
+    {
+        if (! region || i < 0 || i >= kMaxSlots) return 0;
+        auto& s = region->slots[i];
+        m.version = kProtocolVersion;
+        m.size = sizeof (FixMsg);
+        m.fixNumber = currentFixNumber (i) + 1;
         seqWrite (s.fixSeq, s.fix, &m, sizeof (m));
         return m.fixNumber;
+    }
+
+    // Find a live Scout's slot by its ID (used by Scouts to follow a partner).
+    int findSlot (uint64_t id) const
+    {
+        if (! region || id == 0) return -1;
+        for (int i = 0; i < kMaxSlots; ++i)
+        {
+            uint64_t o = 0;
+            if (slotAlive (i, o) && o == id) return i;
+        }
+        return -1;
     }
 
     static uint64_t randomId()

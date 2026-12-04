@@ -33,7 +33,7 @@ private:
     juce::Slider amountKnob;
     juce::TextButton abButton { "A/B" }, resetButton { "RESET" };
     juce::ToggleButton allowToggle { "ALLOW COMMAND" };
-    juce::Label fixLabel, originLabel;
+    juce::Label fixLabel, originLabel, liveLabel;
     std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> amountAtt;
     std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> abAtt, allowAtt;
     MixScoutProcessor::LinkState linkState = MixScoutProcessor::LinkState::NoLink;

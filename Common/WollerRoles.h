@@ -1,4 +1,4 @@
-// The 40 MIX Scout roles. IDs are PERMANENT: never renumber, only add.
+// The 42 MIX Scout roles. IDs are PERMANENT: never renumber, only add.
 // Family is also implied by the ID range, so an older MIX Command can fall back
 // to family rules for a role it has never heard of:
 //   Low End 10-29 · Drums 30-49 · Music 50-79 · Vocals 80-99 · FX 100-129
@@ -35,7 +35,7 @@ struct RoleInfo
 enum RoleIds : uint16_t
 {
     RoleKick = 10, RoleKickTop = 11, RoleKickTail = 12, RoleSubBass = 13, RoleMidBass = 14,
-    RoleReese = 15, RoleRollingBass = 16, Role808 = 17,
+    RoleReese = 15, RoleRollingBass = 16, Role808 = 17, RoleGrowl = 18, RoleRiddimBass = 19,
     RoleDrumBus = 30, RoleClap = 31, RoleHats = 32, RoleOpenHats = 33, RolePerc = 34, RoleToms = 35,
     RoleShakers = 36, RoleDrumLoop = 37, RoleCrash = 38,
     RoleSynthBus = 50, RoleLead = 51, RoleAcid = 52, RoleScreech = 53, RoleStab = 54, RolePad = 55,
@@ -56,6 +56,8 @@ inline const RoleInfo* roleTable (int& count)
         { RoleReese,       "Reese/Wobble Bass", FamLowEnd, {  4, 8,  7,  6,  4,  2 },   0.0f,  -4.0f },
         { RoleRollingBass, "Rolling Bass",      FamLowEnd, {  6, 8,  6,  4,  2,  1 },   0.0f,  -4.0f },
         { Role808,         "808/Sub Layer",     FamLowEnd, {  9, 7,  2,  0,  0,  0 },   0.0f,  -3.0f },
+        { RoleGrowl,       "Growl/Neuro Bass",  FamLowEnd, {  3, 7,  9,  8,  5,  2 },   0.0f,  -3.0f },
+        { RoleRiddimBass,  "Riddim Bass",       FamLowEnd, {  4, 8,  9,  8,  5,  2 },   0.0f,  -3.0f },
 
         { RoleDrumBus,     "Drum Bus",          FamDrums,  {  8, 8,  5,  5,  6,  7 },   0.0f,  -2.0f },
         { RoleClap,        "Clap/Snare",        FamDrums,  {  0, 2,  4,  6,  7,  6 }, 150.0f,  -6.0f },

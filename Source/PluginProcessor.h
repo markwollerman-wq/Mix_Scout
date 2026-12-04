@@ -9,7 +9,7 @@ class MixScoutProcessor : public juce::AudioProcessor,
                           private juce::Timer
 {
 public:
-    static constexpr uint32_t kBuild = 100;   // 1.0.0
+    static constexpr uint32_t kBuild = 150;   // 1.5.0
 
     MixScoutProcessor();
     ~MixScoutProcessor() override;
@@ -49,27 +49,45 @@ public:
     void setRole (int roleId);
     int  getRole() const { return roleId.load(); }
     juce::Colour getTrackColour() const;
+    uint64_t getScoutId() const { return scoutId.load(); }
 
     enum class LinkState { NoLink, Waiting, Linked };
     LinkState getLinkState() const;
     juce::String getFixOrigin() const;
     uint32_t getFixNumberApplied() const { return fixApplied.load(); }
 
+    // v2 extras that are not plugin parameters (partners, duck pattern, locks)
+    struct ExtState
+    {
+        woller::FixMsg::Adaptive adaptive[woller::kMaxEqBands];
+        woller::FixMsg::Duck duck;
+        woller::FixMsg::Lock locks[woller::kMaxLocks];
+        uint32_t numLocks = 0;
+    };
+    ExtState getExt() const;
+
     woller::FixData currentFixFromParams() const;
-    void applyFix (const woller::FixData&, const juce::String& origin);   // message thread
+    woller::FixMsg currentFixMsg() const;               // params + extras, as a full message
+    void applyFixMsg (const woller::FixMsg&, const juce::String& origin);   // message thread
+    void applyFix (const woller::FixData& f, const juce::String& origin);   // v1-style fix
     void resetFix();
     void pollFixMailbox();          // called by timer; public for tests
 
+    float getAdaptScale (int band) const { return adaptCur[band].load(); }
+    float getDuckGainDb() const { return duckNowDb.load(); }
+    bool  isLockedNow() const { return lockedNow.load(); }
+
     static juce::String describeFix (const woller::FixData&);
+    juce::String describeCurrentFix() const;
 
 private:
-    // threads
     void run() override;            // analysis + publish
     void timerCallback() override { pollFixMailbox(); }
 
     static juce::AudioProcessorValueTreeState::ParameterLayout createLayout();
     void claim();
     void publish();
+    void updateAdaptiveTargets();
 
     woller::Link link;
     std::atomic<int> slotIndex { -1 };
@@ -92,34 +110,50 @@ private:
     std::atomic<uint32_t> lastSeenFix { 0 }, fixApplied { 0 }, fixRejected { 0 };
     juce::String fixOrigin;
     mutable juce::SpinLock originLock;
+    ExtState ext;
+    mutable juce::SpinLock extLock;
+
+    // adaptive following
+    std::atomic<float> adaptTarget[woller::kMaxEqBands] {}, adaptCur[woller::kMaxEqBands] {};
+    float partnerPeak[woller::kMaxEqBands] {};
 
     // transport / heartbeat
     std::atomic<uint64_t> audioCounter { 0 };
-    std::atomic<double> samplePos { 0 }, sampleRateNow { 0 };
-    std::atomic<float> bpm { 0 };
+    std::atomic<double> samplePos { 0 }, sampleRateNow { 0 }, ppqNow { 0 };
+    std::atomic<float> bpm { 0 }, beatsPerBar { 4 };
+    std::atomic<bool> playing { false }, lockedNow { false };
+    std::atomic<float> duckNowDb { 0 };
 
     // ---- DSP ----
     struct BandState
     {
         woller::Biquad s1[2], s2[2];
         int type = woller::EqOff;
-        float freq = 1000, gain = 0, q = 0.707f;     // smoothed current
+        float freq = 1000, gain = 0, q = 0.707f;
         bool active = false;
     };
     BandState bands[woller::kMaxEqBands];
+    float adaptSm[woller::kMaxEqBands] {};
     woller::Biquad monoHp[2];
     float monoFreqCur = 0;
-    juce::SmoothedValue<float> trimGain, wetMix;
+    woller::Biquad duckLp[2][2];
+    float duckFreqCur = -1;
+    juce::SmoothedValue<float> trimGain, wetMix, widthSm;
     double fs = 48000.0;
-    juce::AudioBuffer<float> preBuf, dryBuf;
+    juce::AudioBuffer<float> preBuf;
+    std::vector<float> phaseBuf;
+    ExtState extAudio;              // audio-thread copy
 
     std::atomic<float>* pBypass = nullptr; std::atomic<float>* pAmount = nullptr;
     std::atomic<float>* pTrim = nullptr;   std::atomic<float>* pAllow = nullptr;
-    std::atomic<float>* pMono = nullptr;
+    std::atomic<float>* pMono = nullptr;   std::atomic<float>* pWidth = nullptr;   std::atomic<float>* pFlip = nullptr;
+    std::atomic<float>* pDuckDepth = nullptr; std::atomic<float>* pDuckRelease = nullptr; std::atomic<float>* pDuckFreq = nullptr;
     std::atomic<float>* pType[woller::kMaxEqBands] {}; std::atomic<float>* pFreq[woller::kMaxEqBands] {};
     std::atomic<float>* pGain[woller::kMaxEqBands] {}; std::atomic<float>* pQ[woller::kMaxEqBands] {};
+    std::atomic<float>* pAdapt[woller::kMaxEqBands] {};
 
     void updateFilters (int numSamples);
+    float duckGainAt (double beat, double bpmNow) const;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (MixScoutProcessor)
 };

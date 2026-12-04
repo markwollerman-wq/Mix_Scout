@@ -104,8 +104,8 @@ MixScoutEditor::MixScoutEditor (MixScoutProcessor& p) : AudioProcessorEditor (p)
     amountKnob.setTextBoxStyle (juce::Slider::TextBoxBelow, false, 60, 16);
     amountKnob.setTextValueSuffix (" %");
     amountKnob.setColour (juce::Slider::textBoxOutlineColourId, juce::Colours::transparentBlack);
-    amountKnob.setNumDecimalPlacesToDisplay (0);
     amountAtt = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment> (proc.apvts, "amount", amountKnob);
+    amountKnob.setNumDecimalPlacesToDisplay (0);
     addAndMakeVisible (amountKnob);
 
     abButton.setClickingTogglesState (true);
@@ -126,8 +126,11 @@ MixScoutEditor::MixScoutEditor (MixScoutProcessor& p) : AudioProcessorEditor (p)
     originLabel.setFont (juce::FontOptions (11.5f));
     originLabel.setColour (juce::Label::textColourId, Colours::textDim);
     addAndMakeVisible (originLabel);
+    liveLabel.setFont (juce::FontOptions (11.5f, juce::Font::bold));
+    liveLabel.setColour (juce::Label::textColourId, Colours::neon);
+    addAndMakeVisible (liveLabel);
 
-    setSize (460, 310);
+    setSize (460, 330);
     startTimerHz (24);
 }
 
@@ -155,7 +158,7 @@ void MixScoutEditor::paint (juce::Graphics& g)
     g.drawText ("ROLE", 244, 54, 40, 26, juce::Justification::centredLeft);
 
     // fix panel
-    auto fixArea = juce::Rectangle<float> (8.0f, 192.0f, (float) getWidth() - 16.0f, 110.0f);
+    auto fixArea = juce::Rectangle<float> (8.0f, 192.0f, (float) getWidth() - 16.0f, 130.0f);
     drawGlossPanel (g, fixArea, 8.0f);
     g.setColour (Colours::neon);
     g.setFont (juce::FontOptions (11.0f, juce::Font::bold));
@@ -170,9 +173,10 @@ void MixScoutEditor::resized()
     amountKnob.setBounds (14, 198, 76, 98);
     fixLabel.setBounds (96, 214, getWidth() - 110, 22);
     originLabel.setBounds (96, 236, getWidth() - 110, 18);
-    abButton.setBounds (96, 264, 64, 28);
-    resetButton.setBounds (168, 264, 72, 28);
-    allowToggle.setBounds (256, 264, 190, 28);
+    liveLabel.setBounds (96, 254, getWidth() - 110, 18);
+    abButton.setBounds (96, 284, 64, 28);
+    resetButton.setBounds (168, 284, 72, 28);
+    allowToggle.setBounds (256, 284, 190, 28);
 }
 
 void MixScoutEditor::timerCallback()
@@ -182,7 +186,14 @@ void MixScoutEditor::timerCallback()
     const bool bypassed = proc.apvts.getRawParameterValue ("bypass")->load() > 0.5f;
     spectrum.setData (proc.getSnapshot(), fix, amount, ! bypassed);
 
-    fixLabel.setText (MixScoutProcessor::describeFix (fix), juce::dontSendNotification);
+    fixLabel.setText (proc.describeCurrentFix(), juce::dontSendNotification);
+    juce::StringArray live;
+    for (int i = 0; i < kMaxEqBands; ++i)
+        if (proc.apvts.getRawParameterValue ("b" + juce::String (i + 1) + "adapt")->load() > 0.5f && fix.bands[i].on)
+            live.add ("Adaptive " + juce::String (juce::roundToInt (fix.bands[i].freqHz)) + " Hz " + juce::String (juce::roundToInt (proc.getAdaptScale (i) * 100)) + "%");
+    if (proc.apvts.getRawParameterValue ("duckDepth")->load() > 0.01f) live.add ("Duck " + juce::String (proc.getDuckGainDb(), 1) + " dB");
+    if (proc.isLockedNow()) live.add ("LOCKED SECTION - fix off");
+    liveLabel.setText (live.joinIntoString ("   "), juce::dontSendNotification);
     const auto origin = proc.getFixOrigin();
     originLabel.setText (bypassed ? "B: listening to the original (fix bypassed)"
                                   : (origin.isNotEmpty() ? "From MIX Command: " + origin : "Fixes from MIX Command appear here"),

@@ -10,9 +10,17 @@ namespace woller
 struct AnalysisSnapshot
 {
     float pre[kNumBands], post[kNumBands];
+    float preSide[kNumBands], preL[kNumBands], preR[kNumBands];
+    float step[kZones][kSteps];
+    float zoneFast[kZones];
     float lufsPre = -100, lufsPost = -100, rmsDb = -100, peakDb = -100, crestDb = 0;
     float widthSub = 0, widthLow = 0, widthFull = 0, corrSub = 1, corrLow = 1, corrFull = 1;
-    AnalysisSnapshot() { for (int b = 0; b < kNumBands; ++b) pre[b] = post[b] = -100.0f; }
+    AnalysisSnapshot()
+    {
+        for (int b = 0; b < kNumBands; ++b) pre[b] = post[b] = preSide[b] = preL[b] = preR[b] = -100.0f;
+        for (auto& z : step) for (auto& v : z) v = -100.0f;
+        for (auto& v : zoneFast) v = -100.0f;
+    }
 };
 
 // Precomputed FFT-bin -> third-octave-band weights (fractional bin overlap).
@@ -107,7 +115,7 @@ inline float offlineLoudness (const juce::AudioBuffer<float>& buf, int start, in
 class BusAnalyzer
 {
 public:
-    static constexpr int fftOrder = 13, fftSize = 1 << fftOrder, hop = 2048;
+    static constexpr int fftOrder = 13, fftSize = 1 << fftOrder, hop = 4096;
     static constexpr int fifoSize = 1 << 17;
 
     explicit BusAnalyzer (bool withPost = true) : hasPost (withPost) {}
@@ -139,14 +147,26 @@ public:
             subLp[i][0].set (EqHighCut, fs, 60, 0, kBW4q1); subLp[i][1].set (EqHighCut, fs, 60, 0, kBW4q2);
             lowHp[i].set (EqLowCut, fs, 60, 0, 0.707); lowLp[i].set (EqHighCut, fs, 250, 0, 0.707);
         }
-        for (int b = 0; b < kNumBands; ++b) smPre[b] = smPost[b] = 1e-12;
+        for (int b = 0; b < kNumBands; ++b) smPre[b] = smPost[b] = smSide[b] = smL[b] = smR[b] = 1e-12;
+        zf[0].set (EqHighCut, fs, 60, 0, 0.707);
+        zf[1].set (EqLowCut, fs, 60, 0, 0.707);    zf[2].set (EqHighCut, fs, 250, 0, 0.707);
+        zf[3].set (EqLowCut, fs, 250, 0, 0.707);   zf[4].set (EqHighCut, fs, 800, 0, 0.707);
+        zf[5].set (EqLowCut, fs, 800, 0, 0.707);   zf[6].set (EqHighCut, fs, 2500, 0, 0.707);
+        zf[7].set (EqLowCut, fs, 2500, 0, 0.707);  zf[8].set (EqHighCut, fs, 6000, 0, 0.707);
+        zf[9].set (EqLowCut, fs, 6000, 0, 0.707);  zf[10].setIdentity();
+        for (auto& z : stepAcc) z = 0;
+        for (auto& r : stepE) for (auto& v : r) v = 1e-12;
+        stepN = 0; curStep = -1;
+        for (auto& v : zfast) v = 1e-12;
+        fastAlpha = 1.0 - std::exp (-1.0 / (0.04 * fs));
         hopAlpha = 1.0 - std::exp (-(hop / fs) / 0.45);
         resetAccumulators();
         prepared = true;
     }
 
     // Audio thread. post may be null (Command: analyses the master only).
-    void push (const float* preL, const float* preR, const float* postL, const float* postR, int n) noexcept
+    void push (const float* preL, const float* preR, const float* postL, const float* postR, int n,
+               const float* barPhase = nullptr) noexcept
     {
         if (! prepared) return;
         int s1, n1, s2, n2;
@@ -159,6 +179,7 @@ public:
                 ring[1][(size_t) (dst + i)] = preR[src + i];
                 ring[2][(size_t) (dst + i)] = postL ? postL[src + i] : preL[src + i];
                 ring[3][(size_t) (dst + i)] = postR ? postR[src + i] : preR[src + i];
+                ring[4][(size_t) (dst + i)] = barPhase ? barPhase[src + i] : -1.0f;
             }
         };
         if (n1 > 0) put (s1, 0, n1);
@@ -178,7 +199,8 @@ public:
         {
             for (int i = 0; i < cnt; ++i)
                 updated |= consume (ring[0][(size_t) (start + i)], ring[1][(size_t) (start + i)],
-                                    ring[2][(size_t) (start + i)], ring[3][(size_t) (start + i)]);
+                                    ring[2][(size_t) (start + i)], ring[3][(size_t) (start + i)],
+                                    ring[4][(size_t) (start + i)]);
         };
         if (n1 > 0) run (s1, n1);
         if (n2 > 0) run (s2, n2);
@@ -193,13 +215,20 @@ private:
     juce::SpinLock prepareLock;
     double fs = 48000.0, winPow = 1.0, hopAlpha = 0.1;
     juce::AbstractFifo fifo { fifoSize };
-    std::vector<float> ring[4];
-    std::vector<float> hist[2];      // mono pre / mono post history for FFT
+    std::vector<float> ring[5];
+    std::vector<float> hist[3];      // pre mid / pre side / post mono history for FFT
     int histPos = 0, sinceHop = 0;
     juce::dsp::FFT fft { fftOrder };
     std::unique_ptr<juce::dsp::WindowingFunction<float>> window;
     BandMapper mapper;
-    double smPre[kNumBands] {}, smPost[kNumBands] {};
+    double smPre[kNumBands] {}, smPost[kNumBands] {}, smSide[kNumBands] {}, smL[kNumBands] {}, smR[kNumBands] {};
+    std::vector<float> work2 = std::vector<float> ((size_t) fftSize * 2), pS = std::vector<float> ((size_t) fftSize / 2),
+                       pL = std::vector<float> ((size_t) fftSize / 2), pR = std::vector<float> ((size_t) fftSize / 2);
+    // rhythm fingerprint
+    Biquad zf[11];
+    double stepAcc[kZones] {}; int stepN = 0, curStep = -1;
+    double stepE[kZones][kSteps] {};
+    double zfast[kZones] {}; double fastAlpha = 0.0005; int fastCount = 0;
     std::vector<float> work = std::vector<float> ((size_t) fftSize * 2), power = std::vector<float> ((size_t) fftSize / 2);
 
     // Loudness: 100 ms blocks, 30-block (3 s) rings
@@ -224,12 +253,37 @@ private:
         stereoIdx = 0;
     }
 
-    bool consume (float pl, float pr, float ql, float qr)
+    bool consume (float pl, float pr, float ql, float qr, float phase)
     {
         // Spectrum history
-        hist[0][(size_t) histPos] = 0.5f * (pl + pr);
-        hist[1][(size_t) histPos] = 0.5f * (ql + qr);
+        const float mid = 0.5f * (pl + pr);
+        hist[0][(size_t) histPos] = mid;
+        hist[1][(size_t) histPos] = 0.5f * (pl - pr);
+        hist[2][(size_t) histPos] = 0.5f * (ql + qr);
         histPos = (histPos + 1) & (fftSize - 1);
+
+        // Zone levels: fast (40 ms) and per 1/16 step of the bar (rhythm fingerprint), pre signal
+        float z[kZones];
+        z[0] = zf[0].process (mid);
+        z[1] = zf[2].process (zf[1].process (mid));
+        z[2] = zf[4].process (zf[3].process (mid));
+        z[3] = zf[6].process (zf[5].process (mid));
+        z[4] = zf[8].process (zf[7].process (mid));
+        z[5] = zf[9].process (mid);
+        for (int k = 0; k < kZones; ++k) zfast[k] += fastAlpha * ((double) z[k] * z[k] - zfast[k]);
+        if (++fastCount >= 256)
+        {
+            fastCount = 0;
+            for (int k = 0; k < kZones; ++k) snap.zoneFast[k] = powToDb (zfast[k]);
+        }
+        if (phase >= 0.0f)
+        {
+            const int stepNow = std::clamp ((int) (phase * kSteps), 0, kSteps - 1);
+            if (stepNow != curStep) finishStep (stepNow);
+            for (int k = 0; k < kZones; ++k) stepAcc[k] += (double) z[k] * z[k];
+            ++stepN;
+        }
+        else if (curStep >= 0) finishStep (-1);
 
         // Loudness
         const float kpl = kw[0].process (pl), kpr = kw[1].process (pr);
@@ -246,7 +300,7 @@ private:
         st[1][0] += ll * ll; st[1][1] += lr * lr; st[1][2] += ll * lr;
         st[2][0] += ql * ql; st[2][1] += qr * qr; st[2][2] += ql * qr;
 
-        bool updated = false;
+        bool updated = fastCount == 0;
         if (++blockPos >= blockLen) { finishBlock(); updated = true; }
         if (++sinceHop >= hop) { sinceHop = 0; doFFT(); updated = true; }
         return updated;
@@ -286,28 +340,66 @@ private:
         stereo (sums[6], sums[7], sums[8], snap.widthFull, snap.corrFull);
     }
 
+    void finishStep (int next)
+    {
+        if (curStep >= 0 && stepN > 32)
+            for (int k = 0; k < kZones; ++k)
+            {
+                stepE[k][curStep] += 0.35 * (stepAcc[k] / stepN - stepE[k][curStep]);
+                snap.step[k][curStep] = powToDb (stepE[k][curStep]);
+            }
+        for (auto& v : stepAcc) v = 0;
+        stepN = 0;
+        curStep = next;
+    }
+
+    void bandsFromPower (const std::vector<float>& pw, double* sm, float* dst)
+    {
+        float bp[kNumBands];
+        mapper.map (pw.data(), bp);
+        for (int b = 0; b < kNumBands; ++b)
+        {
+            sm[b] += hopAlpha * ((double) bp[b] - sm[b]);
+            dst[b] = powToDb (sm[b]);
+        }
+    }
+
     void doFFT()
     {
-        for (int which = 0; which < (hasPost ? 2 : 1); ++which)
+        const double norm = 2.0 / (fftSize * winPow);
+        // pre: complex mid + side -> mono, side, left, right
+        for (int i = 0; i < fftSize; ++i)
         {
-            std::fill (work.begin(), work.end(), 0.0f);
-            for (int i = 0; i < fftSize; ++i)
-                work[(size_t) i] = hist[which][(size_t) ((histPos + i) & (fftSize - 1))];
-            window->multiplyWithWindowingTable (work.data(), fftSize);
-            fft.performFrequencyOnlyForwardTransform (work.data(), true);
-            for (int k = 0; k < fftSize / 2; ++k)
-                power[(size_t) k] = (float) (2.0 * work[(size_t) k] * work[(size_t) k] / (fftSize * winPow));
-            float bp[kNumBands];
-            mapper.map (power.data(), bp);
-            double* sm = which == 0 ? smPre : smPost;
-            float* dst = which == 0 ? snap.pre : snap.post;
-            for (int b = 0; b < kNumBands; ++b)
-            {
-                sm[b] += hopAlpha * ((double) bp[b] - sm[b]);
-                dst[b] = powToDb (sm[b]);
-            }
+            work[(size_t) i]  = hist[0][(size_t) ((histPos + i) & (fftSize - 1))];
+            work2[(size_t) i] = hist[1][(size_t) ((histPos + i) & (fftSize - 1))];
         }
-        if (! hasPost) std::copy (std::begin (snap.pre), std::end (snap.pre), snap.post);
+        std::fill (work.begin() + fftSize, work.end(), 0.0f);
+        std::fill (work2.begin() + fftSize, work2.end(), 0.0f);
+        window->multiplyWithWindowingTable (work.data(), fftSize);
+        window->multiplyWithWindowingTable (work2.data(), fftSize);
+        fft.performRealOnlyForwardTransform (work.data(), true);
+        fft.performRealOnlyForwardTransform (work2.data(), true);
+        for (int k = 0; k < fftSize / 2; ++k)
+        {
+            const float mr = work[(size_t) (2 * k)], mi = work[(size_t) (2 * k + 1)];
+            const float sr = work2[(size_t) (2 * k)], si = work2[(size_t) (2 * k + 1)];
+            power[(size_t) k] = (float) (norm * (mr * mr + mi * mi));
+            pS[(size_t) k]    = (float) (norm * (sr * sr + si * si));
+            pL[(size_t) k]    = (float) (norm * ((mr + sr) * (mr + sr) + (mi + si) * (mi + si)));
+            pR[(size_t) k]    = (float) (norm * ((mr - sr) * (mr - sr) + (mi - si) * (mi - si)));
+        }
+        bandsFromPower (power, smPre, snap.pre);
+        bandsFromPower (pS, smSide, snap.preSide);
+        bandsFromPower (pL, smL, snap.preL);
+        bandsFromPower (pR, smR, snap.preR);
+
+        if (! hasPost) { std::copy (std::begin (snap.pre), std::end (snap.pre), snap.post); return; }
+        std::fill (work.begin(), work.end(), 0.0f);
+        for (int i = 0; i < fftSize; ++i) work[(size_t) i] = hist[2][(size_t) ((histPos + i) & (fftSize - 1))];
+        window->multiplyWithWindowingTable (work.data(), fftSize);
+        fft.performFrequencyOnlyForwardTransform (work.data(), true);
+        for (int k = 0; k < fftSize / 2; ++k) power[(size_t) k] = (float) (norm * work[(size_t) k] * work[(size_t) k]);
+        bandsFromPower (power, smPost, snap.post);
     }
 };
 } // namespace woller
